@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+layers_dir="$1"
+env_dir="$2/env"
+plan_path="$3"
+
+echo "---> Chainguard Go Buildpack"
+
+# Verify Go is available from wolfi-base
+if ! command -v go >/dev/null 2>&1; then
+    echo "ERROR: Go toolchain not found in builder image"
+    exit 1
+fi
+
+go_version=$(go version | awk '{print $3}')
+echo "---> Using Go ${go_version}"
+
+# Verify go.mod exists
+if [ ! -f go.mod ]; then
+    echo "ERROR: go.mod not found"
+    exit 1
+fi
+
+# Parse module information
+module_path=$(grep "^module " go.mod | awk '{print $2}')
+echo "---> Building module: ${module_path}"
+
+# Determine main package (root main.go, or cmd/* structure)
+main_package="."
+if [ -f main.go ]; then
+    main_package="."
+elif [ -d cmd ]; then
+    cmd_dir=$(find cmd -maxdepth 2 -name "main.go" -type f | head -n1 | xargs dirname)
+    if [ -n "$cmd_dir" ]; then
+        main_package="./${cmd_dir}"
+    fi
+fi
+echo "---> Main package: ${main_package}"
+
+# Binary name from module path
+binary_name=$(basename "$module_path")
+echo "---> Binary name: ${binary_name}"
+
+#########################################
+# Layer 1: Go Modules Cache
+#########################################
+gomod_layer="${layers_dir}/gomod-cache"
+mkdir -p "${gomod_layer}"
+
+cat > "${gomod_layer}.toml" <<EOF
+[types]
+  cache = true
+  build = true
+  launch = false
+EOF
+
+export GOPATH="${gomod_layer}"
+export GOMODCACHE="${gomod_layer}/pkg/mod"
+mkdir -p "${GOMODCACHE}"
+
+#########################################
+# Layer 2: Go Build Cache
+#########################################
+gocache_layer="${layers_dir}/gocache"
+mkdir -p "${gocache_layer}"
+
+cat > "${gocache_layer}.toml" <<EOF
+[types]
+  cache = true
+  build = true
+  launch = false
+EOF
+
+export GOCACHE="${gocache_layer}"
+
+#########################################
+# Layer 3: Application Binary
+#########################################
+app_layer="${layers_dir}/app-binary"
+mkdir -p "${app_layer}/bin"
+
+cat > "${app_layer}.toml" <<EOF
+[types]
+  cache = false
+  build = false
+  launch = true
+EOF
+
+# Add binary to PATH
+mkdir -p "${app_layer}/env"
+echo "${app_layer}/bin" > "${app_layer}/env/PATH.prepend"
+echo ":" > "${app_layer}/env/PATH.delim"
+
+#########################################
+# Build Process
+#########################################
+echo "---> Downloading dependencies"
+go mod download
+
+echo "---> Building application"
+go build \
+    -o "${app_layer}/bin/${binary_name}" \
+    -trimpath \
+    -ldflags="-s -w" \
+    "${main_package}"
+
+echo "---> Build successful: ${binary_name}"
+
+# Verify binary creation
+if [ ! -f "${app_layer}/bin/${binary_name}" ]; then
+    echo "ERROR: Binary not created"
+    exit 1
+fi
+
+chmod +x "${app_layer}/bin/${binary_name}"
+
+#########################################
+# Launch Configuration
+#########################################
+cat > "${layers_dir}/launch.toml" <<EOF
+[[processes]]
+  type = "web"
+  command = ["${app_layer}/bin/${binary_name}"]
+  default = true
+
+[[processes]]
+  type = "direct"
+  command = ["${app_layer}/bin/${binary_name}"]
+EOF
+
+echo "---> Buildpack complete"

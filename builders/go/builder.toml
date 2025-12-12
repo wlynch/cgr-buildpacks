@@ -1,0 +1,7 @@
+# Base images used to create the builder
+[build]
+image = "ttl.sh/wlynch/cnb-base"
+
+[run]
+[[run.images]]
+image = "ttl.sh/wlynch/cnb-base"
